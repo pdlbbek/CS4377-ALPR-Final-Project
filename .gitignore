@@ -226,3 +226,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# Downloaded public dataset; keep the folder placeholder
+/data/kaggle/*
+!/data/kaggle/.gitkeep
