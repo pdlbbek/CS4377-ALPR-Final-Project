@@ -1,86 +1,168 @@
 import argparse
+import math
 
 import cv2
+import numpy as np
 import matplotlib.pyplot as plt
 
-from src.preprocessing import to_grayscale, gaussian_blur
+from src.preprocessing import (
+    normalize_resolution,
+    to_grayscale,
+    gaussian_blur
+)
+
 from src.plate_detection import (
     detect_edges,
+    detect_vertical_edges,
+    threshold_gradient,
+    threshold_color,
+    open_regions,
+    close_edges,
     extract_contours,
     filter_contours,
-    score_candidates,
     select_best_candidate,
-    crop_plate
-
+    detect_plate
 )
+
+from src.config import (
+    PREPROCESSING_CONFIG,
+    EDGE_CONFIG,
+    COLOR_CONFIG
+)
+
+
+def show_image(ax, image, title):
+    """Display an image in a subplot."""
+
+    ax.set_title(title)
+    ax.axis("off")
+
+    if image is None or image.size == 0:
+        ax.text(
+            0.5, 0.5,
+            "No detection",
+            ha="center",
+            va="center"
+        )
+        return
+
+    if image.ndim == 2:
+        ax.imshow(image, cmap="gray")
+    else:
+        ax.imshow(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("image", help="Path to the input image")
-    parser.add_argument("--kernel-size", type=int, default=5)
-    parser.add_argument("--sigma", type=float, default=0)
-    parser.add_argument("--low-threshold", type=float, default=50)
-    parser.add_argument("--high-threshold", type=float, default=150)
-    parser.add_argument("--min-aspect-ratio", type=float, default=1.5)
-    parser.add_argument("--max-aspect-ratio", type=float, default=3.0)
-    parser.add_argument("--min-relative-area", type=float, default=0.08)
-    parser.add_argument("--max-relative-area", type=float, default=25.0)
-    parser.add_argument("--min-rectangularity", type=float, default=0.6)
-    parser.add_argument("--target-aspect-ratio", type=float, default=2.0)
-    parser.add_argument("--aspect-ratio-weight", type=float, default=0.5)
-    parser.add_argument("--rectangularity-weight", type=float, default=0.5)
+
+    parser.add_argument("image_path")
+
+    parser.add_argument(
+        "--method",
+        choices=["baseline", "edge", "color"],
+        default="edge"
+    )
+
     args = parser.parse_args()
 
-    # Load the original image
-    image = cv2.imread(args.image)
+    image = cv2.imread(args.image_path)
 
     if image is None:
-        raise ValueError(f"Cannot read image: {args.image}")
+        raise ValueError(
+            f"Unable to read image: {args.image_path}"
+        )
 
-    # Convert to grayscale
-    gray = to_grayscale(image)
-
-    blurred = gaussian_blur(
-    gray,
-    kernel_size=args.kernel_size,
-    sigma=args.sigma
+    # 1. Resolution normalization
+    normalized, _ = normalize_resolution(
+        image,
+        PREPROCESSING_CONFIG["max_dimension"]
     )
 
-    edges = detect_edges(
-    blurred,
-    low_threshold=args.low_threshold,
-    high_threshold=args.high_threshold
-    )
+    stages = [
+        (image, "Original Image"),
+        (normalized, "Normalized Image")
+    ]
 
-    contours = extract_contours(edges)
+    # 2. Generate contours using the selected method
+    if args.method == "color":
 
-    print("Total contours detected:", len(contours))
+        mask = threshold_color(normalized)
 
-    # Copy the original image for visualization
-    contour_image = image.copy()
+        opened = open_regions(
+            mask,
+            COLOR_CONFIG["opening_kernel"]
+        )
 
-    cv2.drawContours(
-        contour_image,
-        contours,
-        -1,
-        (0, 255, 0),
-        2
-    )
+        closed = close_edges(
+            opened,
+            COLOR_CONFIG["closing_kernel"]
+        )
 
+        contours = extract_contours(mask)
+        contours.extend(extract_contours(opened))
+        contours.extend(extract_contours(closed))
+
+        stages.extend([
+            (mask, "HSV Thresholding"),
+            (opened, "Morphological Opening"),
+            (closed, "Morphological Closing")
+        ])
+
+    else:
+
+        gray = to_grayscale(normalized)
+
+        blurred = gaussian_blur(
+            gray,
+            PREPROCESSING_CONFIG["kernel_size"],
+            PREPROCESSING_CONFIG["sigma"]
+        )
+
+        canny = detect_edges(blurred)
+
+        contours = extract_contours(canny)
+
+        stages.extend([
+            (gray, "Grayscale"),
+            (blurred, "Gaussian Blur"),
+            (canny, "Canny Edges")
+        ])
+
+        if args.method == "edge":
+
+            canny_closed = close_edges(
+                canny,
+                EDGE_CONFIG["closing_kernel"]
+            )
+
+            sobel = detect_vertical_edges(blurred)
+
+            otsu = threshold_gradient(sobel)
+
+            sobel_closed = close_edges(
+                otsu,
+                EDGE_CONFIG["sobel_closing_kernel"]
+            )
+
+            contours.extend(extract_contours(canny_closed))
+            contours.extend(extract_contours(sobel_closed))
+
+            stages.extend([
+                (canny_closed, "Closed Canny"),
+                (sobel, "Sobel X"),
+                (otsu, "Otsu Threshold"),
+                (sobel_closed, "Closed Sobel")
+            ])
+
+    # 3. Geometric filtering
     candidates = filter_contours(
-    contours,
-    image.shape,
-    min_aspect_ratio=args.min_aspect_ratio,
-    max_aspect_ratio=args.max_aspect_ratio,
-    min_relative_area=args.min_relative_area,
-    max_relative_area=args.max_relative_area,
-    min_rectangularity=args.min_rectangularity
+        contours,
+        normalized.shape
     )
 
-    print("Candidates after filtering:", len(candidates))
+    candidate_image = normalized.copy()
 
-    candidate_image = image.copy()
-
-    for i, candidate in enumerate(candidates, start=1):
+    for candidate in candidates:
 
         x, y, w, h = candidate["bbox"]
 
@@ -92,105 +174,131 @@ def main():
             2
         )
 
-        print(
-            f"Candidate {i}: "
-            f"AR={candidate['aspect_ratio']:.3f}, "
-            f"Area={candidate['relative_area']:.3f}%, "
-            f"Rectangularity={candidate['rectangularity']:.3f}"
-        )
-
-    scored_candidates = score_candidates(
-    candidates,
-    target_aspect_ratio=args.target_aspect_ratio,
-    aspect_ratio_weight=args.aspect_ratio_weight,
-    rectangularity_weight=args.rectangularity_weight
+    # 4. Candidate selection
+    best = select_best_candidate(
+        normalized,
+        candidates,
+        improved=(args.method in ("edge", "color"))
     )
 
-    best_candidate = select_best_candidate(scored_candidates)
+    selected_image = normalized.copy()
 
-    for rank, candidate in enumerate(scored_candidates, start=1):
-        print(
-            f"Rank {rank}: "
-            f"BBox={candidate['bbox']}, "
-            f"Score={candidate['score']:.4f}"
-        )
+    if best is not None:
 
-    selected_image = image.copy()
-
-    if best_candidate is not None:
-
-        x, y, w, h = best_candidate["bbox"]
+        x, y, w, h = best["bbox"]
 
         cv2.rectangle(
             selected_image,
             (x, y),
-            (x + w - 1, y + h - 1),
-            (0, 255, 0),
+            (x + w, y + h),
+            (0, 0, 255),
             2
         )
 
-        print("Selected bounding box:", best_candidate["bbox"])
+    # 5. Plate extraction
+    plate, bbox = detect_plate(
+        image,
+        method=args.method,
+        rectify=False
+    )
+
+    # 6. Perspective correction
+    corrected_plate, _ = detect_plate(
+        image,
+        method=args.method,
+        rectify=True
+    )
+
+    if plate is None or corrected_plate is None:
+        perspective_status = "No detection"
+
+    elif np.array_equal(plate, corrected_plate):
+        perspective_status = "Unchanged"
 
     else:
-        print("No license plate candidate found.")
+        perspective_status = "Transformed"
 
-    plate = crop_plate(image, best_candidate)
+    stages.extend([
+        (candidate_image, "Filtered Candidates"),
+        (selected_image, "Selected Candidate"),
+        (plate, "Cropped Plate"),
+        (
+            corrected_plate,
+            f"Perspective Correction ({perspective_status})"
+        )
+    ])
 
-    if plate is not None:
-        print("Cropped plate shape:", plate.shape)
+    # 7. Display processing stages
+    columns = 4
+    rows = math.ceil(len(stages) / columns)
 
-        plt.figure("Detected License Plate", figsize=(6, 3))
-
-        plt.imshow(cv2.cvtColor(plate, cv2.COLOR_BGR2RGB))
-        plt.title("Cropped License Plate")
-        plt.axis("off")
-    else:
-        print("No plate could be cropped.")
-
-    # Inspect image dimensions
-    print("Original image shape:", image.shape)
-    print("Grayscale image shape:", gray.shape)
-
-    # Visualize both images
-    fig, axes = plt.subplots(1, 7, figsize=(35, 6))
-
-    axes[0].imshow(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-    axes[0].set_title("Original Image")
-
-    axes[1].imshow(gray, cmap="gray")
-    axes[1].set_title("Grayscale Image")
-
-    axes[2].imshow(blurred, cmap="gray")
-    axes[2].set_title(
-    f"Gaussian Blur ({args.kernel_size}x{args.kernel_size})"
-    ) 
-
-    axes[3].imshow(edges, cmap="gray")
-    axes[3].set_title("Canny Edge Detection")
-
-    axes[4].imshow(
-    cv2.cvtColor(contour_image, cv2.COLOR_BGR2RGB)
-    )
-    axes[4].set_title(f"Contours ({len(contours)})")
-
-    axes[5].imshow(
-    cv2.cvtColor(candidate_image, cv2.COLOR_BGR2RGB)
+    fig, axes = plt.subplots(
+        rows,
+        columns,
+        figsize=(18, 3.5 * rows),
+        squeeze=False
     )
 
-    axes[5].set_title(f"Candidates ({len(candidates)})")
-    axes[6].imshow(
-    cv2.cvtColor(selected_image, cv2.COLOR_BGR2RGB)
-    )
+    for index, (stage_image, title) in enumerate(stages):
 
-    axes[6].set_title("Selected Candidate")
+        show_image(
+            axes.flat[index],
+            stage_image,
+            f"{index + 1}. {title}"
+        )
 
-    for ax in axes:
+    # Hide unused subplots
+    for ax in list(axes.flat)[len(stages):]:
         ax.axis("off")
 
-    plt.tight_layout()
-    plt.show()
+    fig.suptitle(
+        f"License Plate Detection — {args.method.upper()}",
+        fontsize=16
+    )
 
- 
+    plt.tight_layout(rect=[0, 0, 1, 0.95])
+
+    # 8. Print detection information
+    print("\n" + "=" * 50)
+    print("LICENSE PLATE DETECTION")
+    print("=" * 50)
+
+    print(f"Method:              {args.method}")
+    print(f"Total contours:      {len(contours)}")
+    print(f"Accepted candidates: {len(candidates)}")
+    print(f"Detected bbox:       {bbox}")
+    print(f"Perspective:         {perspective_status}")
+
+    if best is not None:
+
+        print(
+            f"Aspect ratio:        "
+            f"{best['aspect_ratio']:.4f}"
+        )
+
+        print(
+            f"Relative area:       "
+            f"{best['relative_area']:.4f}%"
+        )
+
+        print(
+            f"Rectangularity:      "
+            f"{best['rectangularity']:.4f}"
+        )
+
+        if args.method in ("edge", "color"):
+
+            print(
+                f"Character structure: "
+                f"{best['structure_score']:.4f}"
+            )
+
+            print(
+                f"Final score:         "
+                f"{best['score']:.4f}"
+            )
+
+    plt.show()
 
 
 if __name__ == "__main__":
