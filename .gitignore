@@ -5,6 +5,11 @@ __pycache__/
 
 # C extensions
 *.so
+.venv/
+.DS_Store
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
 
 # Distribution / packaging
 .Python
